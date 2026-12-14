@@ -3,18 +3,20 @@ import fs from "node:fs";
 const CFG = {
   RUN_MINUTES: Number(process.env.RUN_MINUTES) > 0 ? Number(process.env.RUN_MINUTES) : 55,
   MAX_PER_DAY: 70,
-  MIN_CREATOR_USD: 50,       // creator must hold at least this much (also used at launch)
-  MAX_FOLLOWERS: 15,         // alert only if X followers are LESS than this
-  WATCH_MINUTES: 20,         // how long to wait for a 2nd holder to appear
-  CHECK_EVERY_SEC: 25,       // how often watched tokens are re-checked
+  MIN_CREATOR_USD: 50, // creator must hold at least this much (also used at launch)
+  MAX_FOLLOWERS: 15, // alert only if X followers are LESS than this
+  WATCH_MINUTES: 20, // how long to wait for a 2nd holder to appear
+  CHECK_EVERY_SEC: 25, // how often watched tokens are re-checked
   MAX_CHECKS_PER_CYCLE: 8,
   MAX_TOKEN_ACCOUNTS: 6,
   MAX_QUEUE: 300,
   KEEP_SEEN: 5000,
   KEEP_HANDLES: 3000,
   WARN_EVERY_HOURS: 6,
-  SOL_USD_FALLBACK: 120,     // only used if the live SOL price can't be fetched
+  SOL_USD_FALLBACK: 120, // only used if the live SOL price can't be fetched
+  SUMMARY_EVERY_RUN: true, // true = Telegram summary after every run, false = only after manual runs
 };
+// Run length: 55 minutes by default (RUN_MINUTES above). The schedule always uses 55.
 
 const TG_TOKEN = (process.env.TG_TOKEN || "").trim();
 const TG_CHAT = (process.env.TG_CHAT || "").trim();
@@ -44,11 +46,9 @@ const PROJECT_WORDS = [
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const PROJECT_RE = new RegExp("\\b(" + PROJECT_WORDS.map(escRe).join("|") + ")\\b", "i");
 const isProject = (t) => PROJECT_RE.test(t || "");
-
 const RESERVED = new Set(["home","i","intent","share","search","hashtag",
   "explore","settings","login","signup","tos","privacy","messages",
   "notifications","compose","about"]);
-
 const isAddr = (s) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s || "");
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;")
   .replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -67,7 +67,29 @@ const seen = new Set(Array.isArray(st.seen) ? st.seen : []);
 const handles = new Set(Array.isArray(st.handles) ? st.handles : []);
 const watch = new Map(Array.isArray(st.watch) ? st.watch : []);
 const queue = [];
+
+// ---------- stats + rejection breakdown ----------
 const stats = { events: 0, creatorOk: 0, processed: 0, watched: 0, alerts: 0 };
+const rej = {};
+const bump = (k) => { rej[k] = (rej[k] || 0) + 1; };
+
+function buildReport() {
+  const lines = [
+    "SCAN REPORT",
+    `new tokens seen: ${stats.events}`,
+    `passed creator>=$${CFG.MIN_CREATOR_USD}: ${stats.creatorOk}`,
+    `X profile checked: ${stats.processed}`,
+    `put on watchlist: ${stats.watched}`,
+    `alerts sent: ${stats.alerts}`,
+    "",
+    "Why tokens were rejected:",
+  ];
+  for (const k of Object.keys(rej).sort((a, b) => rej[b] - rej[a])) {
+    lines.push(`  ${k}: ${rej[k]}`);
+  }
+  lines.push("", `still watching: ${watch.size}`);
+  return lines.join("\n");
+}
 
 function save() {
   st.seen = [...seen].slice(-CFG.KEEP_SEEN);
@@ -168,7 +190,7 @@ async function rpc(method, params) {
   });
   if (!res.ok) throw new Error("Helius HTTP " + res.status);
   const j = await res.json();
-  if (j && j.error) throw new Error("Helius: " + String(j.error.message || "error").slice(0, 80));
+  if (j && j.error) throw new Error("Helius: " + String(j.error.message || "error").slice(0, 100));
   if (!j || j.result === undefined) throw new Error("Helius empty result");
   return j.result;
 }
@@ -211,12 +233,12 @@ async function getPrice(mint) {
   return null;
 }
 
-// Returns {status: "wait" | "drop" | "alert", ...}
+// Returns {status: "wait" | "drop" | "alert", reason, ...}
 async function checkWatch(mint, w) {
   const big = await rpc("getTokenLargestAccounts", [mint, { commitment: "confirmed" }]);
   const accts = (Array.isArray(big?.value) ? big.value : []).filter((a) => Number(a.amount) > 0);
-  if (accts.length > CFG.MAX_TOKEN_ACCOUNTS) return { status: "drop" };
-  if (accts.length <= 2) return { status: "wait" }; // only the curve and the creator so far
+  if (accts.length > CFG.MAX_TOKEN_ACCOUNTS) return { status: "drop", reason: "too_many_token_accounts" };
+  if (accts.length <= 2) return { status: "wait", reason: "only_curve_and_creator" };
 
   const infos = await rpc("getMultipleAccounts", [
     accts.map((a) => a.address), { encoding: "jsonParsed", commitment: "confirmed" }]);
@@ -229,7 +251,7 @@ async function checkWatch(mint, w) {
     return o;
   });
   const owners = [...new Set(ownerOf.filter(Boolean))];
-  if (!owners.length) return { status: "wait" };
+  if (!owners.length) return { status: "wait", reason: "no_owners_found" };
 
   const oi = await rpc("getMultipleAccounts", [
     owners, { encoding: "base64", dataSlice: { offset: 0, length: 0 }, commitment: "confirmed" }]);
@@ -239,7 +261,6 @@ async function checkWatch(mint, w) {
     const v = ov[i];
     isWallet[o] = !!v && v.owner === SYSTEM_PROGRAM && !EXCLUDE_OWNERS.has(o);
   });
-
   const bal = {};
   accts.forEach((a, i) => {
     const o = ownerOf[i];
@@ -248,14 +269,14 @@ async function checkWatch(mint, w) {
     bal[o] = (bal[o] || 0) + amt;
   });
   const n = Object.keys(bal).length;
-  if (n < 2) return { status: "wait" };
-  if (n > 2) return { status: "drop" };
-  if (!(w.creator in bal)) return { status: "drop" }; // creator already sold everything
+  if (n < 2) return { status: "wait", reason: "only_one_real_wallet" };
+  if (n > 2) return { status: "drop", reason: "more_than_2_holders" };
+  if (!(w.creator in bal)) return { status: "drop", reason: "creator_sold_all" };
 
   const price = await getPrice(mint);
-  if (price === null) return { status: "wait" };
+  if (price === null) return { status: "wait", reason: "no_price_found" };
   const creatorUsd = bal[w.creator] * price;
-  if (creatorUsd < CFG.MIN_CREATOR_USD) return { status: "wait" };
+  if (creatorUsd < CFG.MIN_CREATOR_USD) return { status: "wait", reason: "creator_holds_below_min" };
   return { status: "alert", holders: n, creatorUsd };
 }
 
@@ -264,15 +285,16 @@ function onEvent(msg) {
   if (!msg || msg.txType !== "create" || typeof msg.mint !== "string") return;
   stats.events++;
   lastEvent = Date.now();
-  if (seen.has(msg.mint) || !isAddr(msg.mint) || !isAddr(msg.traderPublicKey)) return;
-  if (typeof msg.solAmount !== "number") return;
+  if (seen.has(msg.mint)) return bump("pre_already_seen");
+  if (!isAddr(msg.mint) || !isAddr(msg.traderPublicKey)) return bump("pre_bad_address");
+  if (typeof msg.solAmount !== "number") return bump("pre_no_creator_buy_amount");
   const usd = msg.solAmount * solUsd;
-  if (usd < CFG.MIN_CREATOR_USD) return;
-  if (typeof msg.uri !== "string" || !msg.uri.startsWith("http")) return;
+  if (usd < CFG.MIN_CREATOR_USD) return bump("pre_creator_buy_below_min");
+  if (typeof msg.uri !== "string" || !msg.uri.startsWith("http")) return bump("pre_no_metadata_uri");
   stats.creatorOk++;
   seen.add(msg.mint);
   queue.push({ mint: msg.mint, creator: msg.traderPublicKey, uri: msg.uri, usd, t: Date.now(), tries: 0 });
-  while (queue.length > CFG.MAX_QUEUE) queue.shift();
+  while (queue.length > CFG.MAX_QUEUE) { queue.shift(); bump("queue_overflow"); }
 }
 
 async function handleItem(it) {
@@ -284,24 +306,32 @@ async function handleItem(it) {
   } catch {
     it.tries++;
     if (it.tries < 2 && Date.now() - it.t < 5 * 60000) queue.push(it);
+    else bump("meta_fetch_failed");
     return;
   }
   stats.processed++;
   const handle = pickHandle(meta);
-  if (!handle || handles.has(handle)) return;
+  if (!handle) { bump("x_no_valid_twitter_link"); return; }
+  if (handles.has(handle)) { bump("x_handle_already_used"); return; }
   const desc = typeof meta.description === "string" ? meta.description : "";
-  if (isProject(desc)) { handles.add(handle); return; }
-
+  if (isProject(desc)) { handles.add(handle); bump("x_project_words_in_description"); return; }
   let f;
   try { f = await getFollowers(handle); }
   catch {
     it.tries++;
     if (it.tries < 3 && Date.now() - it.t < 5 * 60000) queue.push(it);
+    else bump("x_lookup_failed");
     return;
   }
-  if (f.gone) { handles.add(handle); return; }
-  if (f.followers >= CFG.MAX_FOLLOWERS || isProject(f.bio)) { handles.add(handle); return; }
-
+  if (f.gone) { handles.add(handle); bump("x_account_not_found"); return; }
+  if (f.followers >= CFG.MAX_FOLLOWERS) {
+    handles.add(handle);
+    const n = f.followers;
+    bump(n < 50 ? "x_followers_15_to_49" : n < 200 ? "x_followers_50_to_199"
+       : n < 1000 ? "x_followers_200_to_999" : "x_followers_1000_plus");
+    return;
+  }
+  if (isProject(f.bio)) { handles.add(handle); bump("x_project_words_in_bio"); return; }
   watch.set(it.mint, {
     creator: it.creator, handle, followers: f.followers,
     bio: f.bio, desc, launchUsd: it.usd, t: Date.now(), lastCheck: 0, errs: 0,
@@ -314,7 +344,7 @@ async function processLoop() {
   while (!stopping) {
     const it = queue.shift();
     if (!it) { await sleep(500); continue; }
-    if (Date.now() - it.t > 10 * 60000) continue;
+    if (Date.now() - it.t > 10 * 60000) { bump("stale_in_queue"); continue; }
     try { await handleItem(it); } catch (e) { console.log("item error"); }
     await sleep(250);
   }
@@ -328,7 +358,10 @@ async function watchLoop() {
     if (Date.now() < heliusPausedUntil) continue;
 
     for (const [mint, w] of [...watch.entries()]) {
-      if (Date.now() - w.t > CFG.WATCH_MINUTES * 60000) watch.delete(mint);
+      if (Date.now() - w.t > CFG.WATCH_MINUTES * 60000) {
+        bump("watch_expired_" + (w.lastWait || "never_checked"));
+        watch.delete(mint);
+      }
     }
     const batch = [...watch.entries()]
       .sort((a, b) => a[1].lastCheck - b[1].lastCheck)
@@ -340,7 +373,7 @@ async function watchLoop() {
       let res;
       try { res = await checkWatch(mint, w); }
       catch (e) {
-        const msg = String(e && e.message ? e.message : "error").replace(HELIUS_KEY, "***").slice(0, 100);
+        const msg = String(e && e.message ? e.message : "error").replace(HELIUS_KEY, "***").slice(0, 200);
         console.log("Holder check error:", msg);
         if (/40[13]|429/.test(msg)) {
           heliusPausedUntil = Date.now() + 10 * 60000;
@@ -348,14 +381,14 @@ async function watchLoop() {
           break;
         }
         w.errs++;
-        if (w.errs >= 5) watch.delete(mint);
+        if (w.errs >= 5) { bump("watch_dropped_after_errors"); watch.delete(mint); }
         continue;
       }
-      if (res.status === "drop") { watch.delete(mint); continue; }
-      if (res.status !== "alert") continue;
+      if (res.status === "drop") { bump("watch_drop_" + res.reason); watch.delete(mint); continue; }
+      if (res.status !== "alert") { w.lastWait = res.reason; continue; }
 
       if (st.day !== todayStr()) { st.day = todayStr(); st.count = 0; }
-      if (st.count >= CFG.MAX_PER_DAY) { watch.delete(mint); continue; }
+      if (st.count >= CFG.MAX_PER_DAY) { bump("daily_cap_reached"); watch.delete(mint); continue; }
 
       const lines = [
         "🆕 <b>New memecoin candidate (PumpPortal)</b>",
@@ -428,15 +461,18 @@ async function main() {
   try { ws && ws.close(); } catch {}
   await sleep(1500);
   save();
-  const summary = `events ${stats.events}, creator>=$${CFG.MIN_CREATOR_USD}: ${stats.creatorOk}, ` +
-    `checked X: ${stats.processed}, watching: ${watch.size}, alerts: ${stats.alerts}`;
-  console.log("done |", summary);
-  if (PING) await tg("✅ Test run finished: " + summary, false);
+
+  const report = buildReport();
+  console.log(report);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "```\n" + report + "\n```\n");
+  }
+  if (PING || CFG.SUMMARY_EVERY_RUN) await tg(report, false);
   process.exit(0);
 }
 
 main().catch((e) => {
-  console.log("Fatal:", String(e && e.message ? e.message : e).replace(HELIUS_KEY, "***").slice(0, 150));
+  console.log("Fatal:", String(e && e.message ? e.message : e).replace(HELIUS_KEY, "***").slice(0, 200));
   try { save(); } catch {}
   process.exit(0);
 });
