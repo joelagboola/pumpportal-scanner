@@ -3,20 +3,18 @@ import fs from "node:fs";
 const CFG = {
   RUN_MINUTES: Number(process.env.RUN_MINUTES) > 0 ? Number(process.env.RUN_MINUTES) : 55,
   MAX_PER_DAY: 70,
-  MIN_CREATOR_USD: 50, // creator must hold at least this much (also used at launch)
-  MAX_FOLLOWERS: 15, // alert only if X followers are LESS than this
-  WATCH_MINUTES: 20, // how long to wait for a 2nd holder to appear
-  CHECK_EVERY_SEC: 25, // how often watched tokens are re-checked
+  MIN_CREATOR_USD: 50, // FILTER 1: creator must hold at least this much (also checked at launch)
+  MAX_HOLDERS: 2, // FILTER 2: real holders must be 1 or 2, never more
+  WATCH_MINUTES: 10, // how long to keep retrying a token that can't be checked yet
+  CHECK_EVERY_SEC: 25, // how often watched tokens are checked
   MAX_CHECKS_PER_CYCLE: 8,
   MAX_TOKEN_ACCOUNTS: 6,
-  MAX_QUEUE: 300,
+  MAX_WATCH: 300,
   KEEP_SEEN: 5000,
-  KEEP_HANDLES: 3000,
   WARN_EVERY_HOURS: 6,
   SOL_USD_FALLBACK: 120, // only used if the live SOL price can't be fetched
   SUMMARY_EVERY_RUN: true, // true = Telegram summary after every run, false = only after manual runs
 };
-// Run length: 55 minutes by default (RUN_MINUTES above). The schedule always uses 55.
 
 const TG_TOKEN = (process.env.TG_TOKEN || "").trim();
 const TG_CHAT = (process.env.TG_CHAT || "").trim();
@@ -33,26 +31,14 @@ const GT = "https://api.geckoterminal.com/api/v2/networks/solana";
 const GT_ACCEPT = "application/json;version=20230302";
 const SYSTEM_PROGRAM = "11111111111111111111111111111111";
 const EXCLUDE_OWNERS = new Set([SYSTEM_PROGRAM, "1nc1nerator11111111111111111111111111111111"]);
+const PUMP_SUPPLY = 1_000_000_000; // pump.fun tokens all have 1B supply
 
-const PROJECT_WORDS = [
-  "platform","protocol","infrastructure","ecosystem","defi","dex","dao",
-  "launchpad","marketplace","staking","yield","liquidity","bridge","wallet",
-  "sdk","api","framework","toolkit","tool","tools","dashboard","analytics",
-  "bot","bots","saas","app","dapp","game","games","gaming","rpg","p2e","nft",
-  "nfts","roadmap","whitepaper","utility","tokenomics","revenue","product",
-  "building","developers","ai agent","ai agents","agentic","automation",
-  "rwa","depin","web3","blockchain","smart contract","smart contracts",
-];
-const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const PROJECT_RE = new RegExp("\\b(" + PROJECT_WORDS.map(escRe).join("|") + ")\\b", "i");
-const isProject = (t) => PROJECT_RE.test(t || "");
-const RESERVED = new Set(["home","i","intent","share","search","hashtag",
-  "explore","settings","login","signup","tos","privacy","messages",
-  "notifications","compose","about"]);
 const isAddr = (s) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s || "");
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;")
   .replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const short = (a) => a.slice(0, 4) + "..." + a.slice(-4);
+const fmtNum = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : n.toFixed(0);
 
 // ---------- state ----------
 const STATE_FILE = "state.json";
@@ -64,12 +50,11 @@ if (st.day !== todayStr()) { st.day = todayStr(); st.count = 0; }
 st.count = Number(st.count) || 0;
 st.lastWarn = Number(st.lastWarn) || 0;
 const seen = new Set(Array.isArray(st.seen) ? st.seen : []);
-const handles = new Set(Array.isArray(st.handles) ? st.handles : []);
 const watch = new Map(Array.isArray(st.watch) ? st.watch : []);
-const queue = [];
+delete st.handles; // no longer used (X filters removed)
 
 // ---------- stats + rejection breakdown ----------
-const stats = { events: 0, creatorOk: 0, processed: 0, watched: 0, alerts: 0 };
+const stats = { events: 0, creatorOk: 0, watched: 0, alerts: 0 };
 const rej = {};
 const bump = (k) => { rej[k] = (rej[k] || 0) + 1; };
 
@@ -77,8 +62,7 @@ function buildReport() {
   const lines = [
     "SCAN REPORT",
     `new tokens seen: ${stats.events}`,
-    `passed creator>=$${CFG.MIN_CREATOR_USD}: ${stats.creatorOk}`,
-    `X profile checked: ${stats.processed}`,
+    `passed creator>=$${CFG.MIN_CREATOR_USD} at launch: ${stats.creatorOk}`,
     `put on watchlist: ${stats.watched}`,
     `alerts sent: ${stats.alerts}`,
     "",
@@ -93,36 +77,11 @@ function buildReport() {
 
 function save() {
   st.seen = [...seen].slice(-CFG.KEEP_SEEN);
-  st.handles = [...handles].slice(-CFG.KEEP_HANDLES);
   st.watch = [...watch.entries()];
   fs.writeFileSync(STATE_FILE, JSON.stringify(st));
 }
 
 // ---------- helpers ----------
-function xHandle(url) {
-  try {
-    const u = new URL(url);
-    const host = u.hostname.replace(/^(www\.|mobile\.)/, "").toLowerCase();
-    if (host !== "x.com" && host !== "twitter.com") return null;
-    const parts = u.pathname.split("/").filter(Boolean);
-    if (parts.length !== 1) return null;
-    const h = parts[0];
-    if (!/^[A-Za-z0-9_]{1,15}$/.test(h)) return null;
-    if (RESERVED.has(h.toLowerCase())) return null;
-    return h.toLowerCase();
-  } catch { return null; }
-}
-
-function pickHandle(meta) {
-  const t = String(meta?.twitter ?? "").trim();
-  if (!t) return null;
-  if (/^@?[A-Za-z0-9_]{1,15}$/.test(t)) {
-    const h = t.replace(/^@/, "").toLowerCase();
-    return RESERVED.has(h) ? null : h;
-  }
-  return xHandle(t.startsWith("http") ? t : "https://" + t);
-}
-
 async function getJson(url, opts = {}) {
   try {
     const res = await fetch(url, {
@@ -164,20 +123,6 @@ async function refreshSol() {
   const v = parseFloat(r.data?.data?.amount);
   if (r.ok && v > 0) solUsd = v;
   else console.log("SOL price fetch failed, using", solUsd);
-}
-
-// ---------- X followers ----------
-async function getFollowers(handle) {
-  const res = await fetch("https://api.fxtwitter.com/" + handle, {
-    headers: { accept: "application/json", "user-agent": UA },
-    signal: AbortSignal.timeout(10000),
-  });
-  if (res.status === 404) return { gone: true };
-  if (!res.ok) throw new Error("FxTwitter HTTP " + res.status);
-  const data = await res.json();
-  const u = data?.user;
-  if (!u || typeof u.followers !== "number") throw new Error("FxTwitter bad format");
-  return { followers: u.followers, bio: typeof u.description === "string" ? u.description : "" };
 }
 
 // ---------- Helius + price ----------
@@ -238,7 +183,7 @@ async function checkWatch(mint, w) {
   const big = await rpc("getTokenLargestAccounts", [mint, { commitment: "confirmed" }]);
   const accts = (Array.isArray(big?.value) ? big.value : []).filter((a) => Number(a.amount) > 0);
   if (accts.length > CFG.MAX_TOKEN_ACCOUNTS) return { status: "drop", reason: "too_many_token_accounts" };
-  if (accts.length <= 2) return { status: "wait", reason: "only_curve_and_creator" };
+  if (accts.length === 0) return { status: "wait", reason: "no_token_accounts_yet" };
 
   const infos = await rpc("getMultipleAccounts", [
     accts.map((a) => a.address), { encoding: "jsonParsed", commitment: "confirmed" }]);
@@ -253,6 +198,7 @@ async function checkWatch(mint, w) {
   const owners = [...new Set(ownerOf.filter(Boolean))];
   if (!owners.length) return { status: "wait", reason: "no_owners_found" };
 
+  // keep only real wallets (system-program owned): this drops the bonding curve, burn address, etc.
   const oi = await rpc("getMultipleAccounts", [
     owners, { encoding: "base64", dataSlice: { offset: 0, length: 0 }, commitment: "confirmed" }]);
   const ov = Array.isArray(oi?.value) ? oi.value : [];
@@ -268,16 +214,24 @@ async function checkWatch(mint, w) {
     const amt = parseFloat(a.uiAmountString ?? a.uiAmount ?? "0") || 0;
     bal[o] = (bal[o] || 0) + amt;
   });
+
   const n = Object.keys(bal).length;
-  if (n < 2) return { status: "wait", reason: "only_one_real_wallet" };
-  if (n > 2) return { status: "drop", reason: "more_than_2_holders" };
+  if (n < 1) return { status: "wait", reason: "no_real_wallet_yet" };
+  if (n > CFG.MAX_HOLDERS) return { status: "drop", reason: "more_than_2_holders" };
   if (!(w.creator in bal)) return { status: "drop", reason: "creator_sold_all" };
 
-  const price = await getPrice(mint);
+  // price: live market price first, fall back to the creator's launch buy price
+  let price = await getPrice(mint);
+  if (price === null && w.initialBuy > 0 && w.launchUsd > 0) price = w.launchUsd / w.initialBuy;
   if (price === null) return { status: "wait", reason: "no_price_found" };
+
   const creatorUsd = bal[w.creator] * price;
   if (creatorUsd < CFG.MIN_CREATOR_USD) return { status: "wait", reason: "creator_holds_below_min" };
-  return { status: "alert", holders: n, creatorUsd };
+
+  const holders = Object.entries(bal)
+    .map(([wallet, amount]) => ({ wallet, amount, usd: amount * price, isCreator: wallet === w.creator }))
+    .sort((a, b) => b.amount - a.amount);
+  return { status: "alert", holders, creatorUsd };
 }
 
 // ---------- new token pipeline ----------
@@ -290,66 +244,24 @@ function onEvent(msg) {
   if (typeof msg.solAmount !== "number") return bump("pre_no_creator_buy_amount");
   const usd = msg.solAmount * solUsd;
   if (usd < CFG.MIN_CREATOR_USD) return bump("pre_creator_buy_below_min");
-  if (typeof msg.uri !== "string" || !msg.uri.startsWith("http")) return bump("pre_no_metadata_uri");
   stats.creatorOk++;
   seen.add(msg.mint);
-  queue.push({ mint: msg.mint, creator: msg.traderPublicKey, uri: msg.uri, usd, t: Date.now(), tries: 0 });
-  while (queue.length > CFG.MAX_QUEUE) { queue.shift(); bump("queue_overflow"); }
-}
-
-async function handleItem(it) {
-  let meta;
-  try {
-    const r = await fetch(it.uri, { signal: AbortSignal.timeout(8000), headers: { "user-agent": UA } });
-    if (!r.ok) throw new Error("meta " + r.status);
-    meta = await r.json();
-  } catch {
-    it.tries++;
-    if (it.tries < 2 && Date.now() - it.t < 5 * 60000) queue.push(it);
-    else bump("meta_fetch_failed");
-    return;
-  }
-  stats.processed++;
-  const handle = pickHandle(meta);
-  if (!handle) { bump("x_no_valid_twitter_link"); return; }
-  if (handles.has(handle)) { bump("x_handle_already_used"); return; }
-  const desc = typeof meta.description === "string" ? meta.description : "";
-  if (isProject(desc)) { handles.add(handle); bump("x_project_words_in_description"); return; }
-  let f;
-  try { f = await getFollowers(handle); }
-  catch {
-    it.tries++;
-    if (it.tries < 3 && Date.now() - it.t < 5 * 60000) queue.push(it);
-    else bump("x_lookup_failed");
-    return;
-  }
-  if (f.gone) { handles.add(handle); bump("x_account_not_found"); return; }
-  if (f.followers >= CFG.MAX_FOLLOWERS) {
-    handles.add(handle);
-    const n = f.followers;
-    bump(n < 50 ? "x_followers_15_to_49" : n < 200 ? "x_followers_50_to_199"
-       : n < 1000 ? "x_followers_200_to_999" : "x_followers_1000_plus");
-    return;
-  }
-  if (isProject(f.bio)) { handles.add(handle); bump("x_project_words_in_bio"); return; }
-  watch.set(it.mint, {
-    creator: it.creator, handle, followers: f.followers,
-    bio: f.bio, desc, launchUsd: it.usd, t: Date.now(), lastCheck: 0, errs: 0,
+  watch.set(msg.mint, {
+    creator: msg.traderPublicKey,
+    name: typeof msg.name === "string" ? msg.name.slice(0, 40) : "",
+    symbol: typeof msg.symbol === "string" ? msg.symbol.slice(0, 15) : "",
+    launchUsd: usd,
+    initialBuy: Number(msg.initialBuy) > 0 ? Number(msg.initialBuy) : 0,
+    t: Date.now(), lastCheck: 0, errs: 0,
   });
   stats.watched++;
+  while (watch.size > CFG.MAX_WATCH) {
+    watch.delete(watch.keys().next().value);
+    bump("watch_overflow");
+  }
 }
 
 let stopping = false;
-async function processLoop() {
-  while (!stopping) {
-    const it = queue.shift();
-    if (!it) { await sleep(500); continue; }
-    if (Date.now() - it.t > 10 * 60000) { bump("stale_in_queue"); continue; }
-    try { await handleItem(it); } catch (e) { console.log("item error"); }
-    await sleep(250);
-  }
-}
-
 let heliusPausedUntil = 0;
 async function watchLoop() {
   while (!stopping) {
@@ -390,23 +302,38 @@ async function watchLoop() {
       if (st.day !== todayStr()) { st.day = todayStr(); st.count = 0; }
       if (st.count >= CFG.MAX_PER_DAY) { bump("daily_cap_reached"); watch.delete(mint); continue; }
 
+      const title = w.name || w.symbol
+        ? `${esc(w.name)}${w.symbol ? " ($" + esc(w.symbol) + ")" : ""}`
+        : "(no name)";
       const lines = [
-        "🆕 <b>New memecoin candidate (PumpPortal)</b>",
+        "🆕 <b>New memecoin candidate</b>",
+        title,
+        "",
         `CA: <code>${esc(mint)}</code>`,
-        `X: https://x.com/${w.handle}`,
-        `Followers: ${w.followers}`,
-        `Holders: ${res.holders} | Creator holds: $${res.creatorUsd.toFixed(0)}`,
-        `Creator: <code>${esc(w.creator)}</code>`,
+        "",
+        `<b>Holders: ${res.holders.length}</b> | Creator holds: $${res.creatorUsd.toFixed(0)}`,
+        `Creator launch buy: ~$${w.launchUsd.toFixed(0)}`,
+        "",
+        "<b>Breakdown:</b>",
+      ];
+      res.holders.forEach((h, i) => {
+        const pct = (h.amount / PUMP_SUPPLY * 100).toFixed(2);
+        lines.push(
+          `${i + 1}. ${h.isCreator ? "Creator" : "Holder"} <code>${esc(h.wallet)}</code>`,
+          `   ${fmtNum(h.amount)} tokens (${pct}%) ≈ $${h.usd.toFixed(0)}`,
+        );
+      });
+      lines.push(
+        "",
+        `X search: https://x.com/search?q=${esc(mint)}`,
         `Chart: https://dexscreener.com/solana/${esc(mint)}`,
         `Pump: https://pump.fun/coin/${esc(mint)}`,
-      ];
-      if (w.bio) lines.push("", "Bio: " + esc(w.bio.slice(0, 120)));
-      if (w.desc) lines.push("", esc(w.desc.slice(0, 200)));
+      );
 
-      watch.delete(mint); handles.add(w.handle); st.count++;
+      watch.delete(mint); st.count++;
       save();
       const ok = await tg(lines.join("\n"));
-      if (!ok) { handles.delete(w.handle); st.count--; break; }
+      if (!ok) { st.count--; break; }
       stats.alerts++;
     }
   }
@@ -439,7 +366,6 @@ async function main() {
 
   const endAt = Date.now() + CFG.RUN_MINUTES * 60000;
   connect();
-  processLoop();
   watchLoop();
 
   let lastSave = Date.now(), lastSol = Date.now(), warnedSilent = false;
