@@ -250,22 +250,48 @@ function hasX(meta) {
   return false;
 }
 
+// backup servers that host the same IPFS file if the main one refuses us
+const IPFS_GATEWAYS = [
+  "https://ipfs.io/ipfs/",
+  "https://gateway.pinata.cloud/ipfs/",
+  "https://dweb.link/ipfs/",
+  "https://w3s.link/ipfs/",
+];
+
+function metaUrls(uri) {
+  const m = String(uri).match(/\/ipfs\/([^/?#]+)/);
+  if (!m) return [uri];
+  return [...new Set([uri, ...IPFS_GATEWAYS.map((g) => g + m[1])])];
+}
+
+// returns { meta } on success, or { meta: null, why } with the reason it failed
 async function fetchMeta(uri) {
-  const TRIES = 4;
-  for (let i = 0; i < TRIES; i++) {
-    try {
-      const r = await fetch(uri, { signal: AbortSignal.timeout(12000), headers: { "user-agent": UA } });
-      if (r.ok) return await r.json();
-    } catch {}
-    if (i < TRIES - 1) await sleep(3000);
+  const urls = metaUrls(uri);
+  let why = "network_or_timeout";
+  for (let round = 0; round < 2; round++) {
+    for (const url of urls) {
+      try {
+        const r = await fetch(url, { signal: AbortSignal.timeout(8000), headers: { "user-agent": UA } });
+        if (r.ok) {
+          try {
+            const j = await r.json();
+            if (j && typeof j === "object") return { meta: j };
+            why = "bad_json";
+          } catch { why = "bad_json"; }
+        } else {
+          why = "http_" + r.status;
+        }
+      } catch { why = "network_or_timeout"; }
+    }
+    if (round < 1) await sleep(3000);
   }
-  return null;
+  return { meta: null, why };
 }
 
 // creator buy is big enough: now make sure there is NO X account, then watch holders
 async function admit(msg, usd) {
-  const meta = await fetchMeta(msg.uri);
-  if (!meta || typeof meta !== "object") return bump("meta_fetch_failed");
+  const { meta, why } = await fetchMeta(msg.uri);
+  if (!meta) return bump("meta_fetch_failed_" + why);
   if (hasX(meta)) return bump("has_x_account_linked");
   stats.noX++;
   watch.set(msg.mint, {
