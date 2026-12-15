@@ -97,18 +97,23 @@ async function getJson(url, opts = {}) {
 }
 
 async function tg(text, html = true) {
-  try {
-    const body = { chat_id: TG_CHAT, text, disable_web_page_preview: true };
-    if (html) body.parse_mode = "HTML";
-    const res = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(10000),
-    });
-    if (res.ok) return true;
-    console.log("Telegram error", res.status);
-  } catch { console.log("Telegram network error"); }
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const body = { chat_id: TG_CHAT, text, disable_web_page_preview: true };
+      if (html) body.parse_mode = "HTML";
+      const res = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (res.ok) return true;
+      console.log("Telegram error", res.status);
+      // a bad request (not rate limiting) will fail every time, so don't retry
+      if (res.status >= 400 && res.status < 500 && res.status !== 429) return false;
+    } catch { console.log("Telegram network error (try " + attempt + " of 3)"); }
+    if (attempt < 3) await sleep(3000);
+  }
   return false;
 }
 
