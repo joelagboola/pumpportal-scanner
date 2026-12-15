@@ -251,12 +251,13 @@ function hasX(meta) {
 }
 
 async function fetchMeta(uri) {
-  for (let i = 0; i < 2; i++) {
+  const TRIES = 4;
+  for (let i = 0; i < TRIES; i++) {
     try {
-      const r = await fetch(uri, { signal: AbortSignal.timeout(8000), headers: { "user-agent": UA } });
+      const r = await fetch(uri, { signal: AbortSignal.timeout(12000), headers: { "user-agent": UA } });
       if (r.ok) return await r.json();
     } catch {}
-    await sleep(2000);
+    if (i < TRIES - 1) await sleep(3000);
   }
   return null;
 }
