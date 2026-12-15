@@ -3,7 +3,7 @@ import fs from "node:fs";
 const CFG = {
   RUN_MINUTES: Number(process.env.RUN_MINUTES) > 0 ? Number(process.env.RUN_MINUTES) : 55,
   MAX_PER_DAY: 70,
-  MIN_CREATOR_USD: 50, // FILTER 1: creator must hold at least this much (also checked at launch)
+  MIN_CREATOR_USD: 20, // FILTER 1: creator must hold at least this much (also checked at launch)
   MAX_HOLDERS: 1, // FILTER 2: only 1 real holder allowed (the creator)
   WATCH_MINUTES: 10, // how long to keep retrying a token that can't be checked yet
   CHECK_EVERY_SEC: 25, // how often watched tokens are checked
