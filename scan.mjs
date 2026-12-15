@@ -4,7 +4,7 @@ const CFG = {
   RUN_MINUTES: Number(process.env.RUN_MINUTES) > 0 ? Number(process.env.RUN_MINUTES) : 55,
   MAX_PER_DAY: 70,
   MIN_CREATOR_USD: 50, // FILTER 1: creator must hold at least this much (also checked at launch)
-  MAX_HOLDERS: 2, // FILTER 2: real holders must be 1 or 2, never more
+  MAX_HOLDERS: 1, // FILTER 2: only 1 real holder allowed (the creator)
   WATCH_MINUTES: 10, // how long to keep retrying a token that can't be checked yet
   CHECK_EVERY_SEC: 25, // how often watched tokens are checked
   MAX_CHECKS_PER_CYCLE: 8,
@@ -54,7 +54,7 @@ const watch = new Map(Array.isArray(st.watch) ? st.watch : []);
 delete st.handles; // no longer used (X filters removed)
 
 // ---------- stats + rejection breakdown ----------
-const stats = { events: 0, creatorOk: 0, watched: 0, alerts: 0 };
+const stats = { events: 0, creatorOk: 0, noX: 0, watched: 0, alerts: 0 };
 const rej = {};
 const bump = (k) => { rej[k] = (rej[k] || 0) + 1; };
 
@@ -63,6 +63,7 @@ function buildReport() {
     "SCAN REPORT",
     `new tokens seen: ${stats.events}`,
     `passed creator>=$${CFG.MIN_CREATOR_USD} at launch: ${stats.creatorOk}`,
+    `no X account linked: ${stats.noX}`,
     `put on watchlist: ${stats.watched}`,
     `alerts sent: ${stats.alerts}`,
     "",
@@ -217,7 +218,7 @@ async function checkWatch(mint, w) {
 
   const n = Object.keys(bal).length;
   if (n < 1) return { status: "wait", reason: "no_real_wallet_yet" };
-  if (n > CFG.MAX_HOLDERS) return { status: "drop", reason: "more_than_2_holders" };
+  if (n > CFG.MAX_HOLDERS) return { status: "drop", reason: "more_than_1_holder" };
   if (!(w.creator in bal)) return { status: "drop", reason: "creator_sold_all" };
 
   // price: live market price first, fall back to the creator's launch buy price
@@ -235,17 +236,37 @@ async function checkWatch(mint, w) {
 }
 
 // ---------- new token pipeline ----------
-function onEvent(msg) {
-  if (!msg || msg.txType !== "create" || typeof msg.mint !== "string") return;
-  stats.events++;
-  lastEvent = Date.now();
-  if (seen.has(msg.mint)) return bump("pre_already_seen");
-  if (!isAddr(msg.mint) || !isAddr(msg.traderPublicKey)) return bump("pre_bad_address");
-  if (typeof msg.solAmount !== "number") return bump("pre_no_creator_buy_amount");
-  const usd = msg.solAmount * solUsd;
-  if (usd < CFG.MIN_CREATOR_USD) return bump("pre_creator_buy_below_min");
-  stats.creatorOk++;
-  seen.add(msg.mint);
+// true if the token metadata links to an X / Twitter account anywhere
+const X_RE = /(^|[\/.@\s])(x\.com|twitter\.com)\b/i;
+function hasX(meta) {
+  const tw = String(meta?.twitter ?? "").trim();
+  if (tw) return true;
+  for (const k of ["website", "external_url", "telegram", "description"]) {
+    const v = meta?.[k];
+    if (typeof v === "string" && X_RE.test(v)) return true;
+  }
+  const ext = meta?.extensions;
+  if (ext && typeof ext === "object" && String(ext.twitter ?? "").trim()) return true;
+  return false;
+}
+
+async function fetchMeta(uri) {
+  for (let i = 0; i < 2; i++) {
+    try {
+      const r = await fetch(uri, { signal: AbortSignal.timeout(8000), headers: { "user-agent": UA } });
+      if (r.ok) return await r.json();
+    } catch {}
+    await sleep(2000);
+  }
+  return null;
+}
+
+// creator buy is big enough: now make sure there is NO X account, then watch holders
+async function admit(msg, usd) {
+  const meta = await fetchMeta(msg.uri);
+  if (!meta || typeof meta !== "object") return bump("meta_fetch_failed");
+  if (hasX(meta)) return bump("has_x_account_linked");
+  stats.noX++;
   watch.set(msg.mint, {
     creator: msg.traderPublicKey,
     name: typeof msg.name === "string" ? msg.name.slice(0, 40) : "",
@@ -259,6 +280,21 @@ function onEvent(msg) {
     watch.delete(watch.keys().next().value);
     bump("watch_overflow");
   }
+}
+
+function onEvent(msg) {
+  if (!msg || msg.txType !== "create" || typeof msg.mint !== "string") return;
+  stats.events++;
+  lastEvent = Date.now();
+  if (seen.has(msg.mint)) return bump("pre_already_seen");
+  if (!isAddr(msg.mint) || !isAddr(msg.traderPublicKey)) return bump("pre_bad_address");
+  if (typeof msg.solAmount !== "number") return bump("pre_no_creator_buy_amount");
+  const usd = msg.solAmount * solUsd;
+  if (usd < CFG.MIN_CREATOR_USD) return bump("pre_creator_buy_below_min");
+  if (typeof msg.uri !== "string" || !msg.uri.startsWith("http")) return bump("pre_no_metadata_uri");
+  stats.creatorOk++;
+  seen.add(msg.mint);
+  admit(msg, usd).catch(() => bump("admit_error"));
 }
 
 let stopping = false;
