@@ -10,7 +10,7 @@ const CFG = {
   // How often each watched token is re-checked, by its age: [token age under X minutes, check every Y seconds]
   CHECK_SCHEDULE: [[3, 25], [15, 120], [Infinity, 600]],
   MAX_CHECKS_PER_CYCLE: 8,
-  MAX_TOKEN_ACCOUNTS: 6,
+  MAX_RPC_CALLS_PER_DAY: 25000, // hard daily ceiling on Helius calls (protects your free credits)
   MAX_WATCH: 300,
   KEEP_SEEN: 5000,
   WARN_EVERY_HOURS: 6,
@@ -39,7 +39,6 @@ const isAddr = (s) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s || "");
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;")
   .replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const short = (a) => a.slice(0, 4) + "..." + a.slice(-4);
 const fmtNum = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : n.toFixed(0);
 
 // how many seconds to wait between checks of a token, based on its age in minutes
@@ -57,9 +56,22 @@ const todayStr = () => new Date().toISOString().slice(0, 10);
 if (st.day !== todayStr()) { st.day = todayStr(); st.count = 0; }
 st.count = Number(st.count) || 0;
 st.lastWarn = Number(st.lastWarn) || 0;
+st.rpcDay = typeof st.rpcDay === "string" ? st.rpcDay : todayStr();
+st.rpcCalls = Number(st.rpcCalls) || 0;
 const seen = new Set(Array.isArray(st.seen) ? st.seen : []);
 const watch = new Map(Array.isArray(st.watch) ? st.watch : []);
 delete st.handles; // no longer used (X filters removed)
+
+// true once today's alert limit has been sent (then nothing more is checked until midnight UTC)
+function capReached() {
+  if (st.day !== todayStr()) { st.day = todayStr(); st.count = 0; }
+  return st.count >= CFG.MAX_PER_DAY;
+}
+// how many Helius calls are left in today's budget
+function rpcBudgetLeft() {
+  if (st.rpcDay !== todayStr()) { st.rpcDay = todayStr(); st.rpcCalls = 0; }
+  return CFG.MAX_RPC_CALLS_PER_DAY - st.rpcCalls;
+}
 
 // ---------- stats + rejection breakdown ----------
 const stats = { events: 0, creatorOk: 0, noX: 0, watched: 0, alerts: 0 };
@@ -74,6 +86,8 @@ function buildReport() {
     `no X account linked: ${stats.noX}`,
     `put on watchlist: ${stats.watched}`,
     `alerts sent: ${stats.alerts}`,
+    `alerts today: ${st.count} / ${CFG.MAX_PER_DAY}`,
+    `Helius calls today: ${st.rpcCalls} / ${CFG.MAX_RPC_CALLS_PER_DAY}`,
     "",
     "Why tokens were rejected:",
   ];
@@ -141,6 +155,12 @@ async function refreshSol() {
 
 // ---------- Helius + price ----------
 async function rpc(method, params) {
+  if (rpcBudgetLeft() <= 0) {
+    const e = new Error("helius daily budget used up");
+    e.budget = true;
+    throw e;
+  }
+  st.rpcCalls++;
   const res = await fetch("https://mainnet.helius-rpc.com/?api-key=" + HELIUS_KEY, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -193,45 +213,56 @@ async function getPrice(mint) {
 }
 
 // Returns {status: "wait" | "drop" | "alert", reason, ...}
+// Step 1 costs ONE Helius call and drops most tokens. Steps 2-3 (two more calls) only run
+// when the token still looks valid, and their result is reused until the holders change.
 async function checkWatch(mint, w) {
   const big = await rpc("getTokenLargestAccounts", [mint, { commitment: "confirmed" }]);
   const accts = (Array.isArray(big?.value) ? big.value : []).filter((a) => Number(a.amount) > 0);
-  if (accts.length > CFG.MAX_TOKEN_ACCOUNTS) return { status: "drop", reason: "too_many_token_accounts" };
   if (accts.length === 0) return { status: "wait", reason: "no_token_accounts_yet" };
+  // the bonding curve holds one account, so more than MAX_HOLDERS + 1 accounts means too many holders
+  if (accts.length > CFG.MAX_HOLDERS + 1) return { status: "drop", reason: "more_than_" + CFG.MAX_HOLDERS + "_holder" };
 
-  const infos = await rpc("getMultipleAccounts", [
-    accts.map((a) => a.address), { encoding: "jsonParsed", commitment: "confirmed" }]);
-  const vals = Array.isArray(infos?.value) ? infos.value : [];
-  const ownerOf = accts.map((a, i) => {
-    const v = vals[i];
-    if (!v) return null;
-    const o = v?.data?.parsed?.info?.owner;
-    if (typeof o !== "string") throw new Error("unparsed token account");
-    return o;
-  });
-  const owners = [...new Set(ownerOf.filter(Boolean))];
-  if (!owners.length) return { status: "wait", reason: "no_owners_found" };
+  const sig = accts.map((a) => a.address + ":" + a.amount).sort().join("|");
+  let bal;
+  if (w.sig === sig && w.bal && typeof w.bal === "object") {
+    bal = w.bal; // nothing changed since the last full check: no extra Helius calls
+  } else {
+    const infos = await rpc("getMultipleAccounts", [
+      accts.map((a) => a.address), { encoding: "jsonParsed", commitment: "confirmed" }]);
+    const vals = Array.isArray(infos?.value) ? infos.value : [];
+    const ownerOf = accts.map((a, i) => {
+      const v = vals[i];
+      if (!v) return null;
+      const o = v?.data?.parsed?.info?.owner;
+      if (typeof o !== "string") throw new Error("unparsed token account");
+      return o;
+    });
+    const owners = [...new Set(ownerOf.filter(Boolean))];
+    if (!owners.length) return { status: "wait", reason: "no_owners_found" };
 
-  // keep only real wallets (system-program owned): this drops the bonding curve, burn address, etc.
-  const oi = await rpc("getMultipleAccounts", [
-    owners, { encoding: "base64", dataSlice: { offset: 0, length: 0 }, commitment: "confirmed" }]);
-  const ov = Array.isArray(oi?.value) ? oi.value : [];
-  const isWallet = {};
-  owners.forEach((o, i) => {
-    const v = ov[i];
-    isWallet[o] = !!v && v.owner === SYSTEM_PROGRAM && !EXCLUDE_OWNERS.has(o);
-  });
-  const bal = {};
-  accts.forEach((a, i) => {
-    const o = ownerOf[i];
-    if (!o || !isWallet[o]) return;
-    const amt = parseFloat(a.uiAmountString ?? a.uiAmount ?? "0") || 0;
-    bal[o] = (bal[o] || 0) + amt;
-  });
+    // keep only real wallets (system-program owned): this drops the bonding curve, burn address, etc.
+    const oi = await rpc("getMultipleAccounts", [
+      owners, { encoding: "base64", dataSlice: { offset: 0, length: 0 }, commitment: "confirmed" }]);
+    const ov = Array.isArray(oi?.value) ? oi.value : [];
+    const isWallet = {};
+    owners.forEach((o, i) => {
+      const v = ov[i];
+      isWallet[o] = !!v && v.owner === SYSTEM_PROGRAM && !EXCLUDE_OWNERS.has(o);
+    });
+    bal = {};
+    accts.forEach((a, i) => {
+      const o = ownerOf[i];
+      if (!o || !isWallet[o]) return;
+      const amt = parseFloat(a.uiAmountString ?? a.uiAmount ?? "0") || 0;
+      bal[o] = (bal[o] || 0) + amt;
+    });
+    w.sig = sig;
+    w.bal = bal;
+  }
 
   const n = Object.keys(bal).length;
   if (n < 1) return { status: "wait", reason: "no_real_wallet_yet" };
-  if (n > CFG.MAX_HOLDERS) return { status: "drop", reason: "more_than_1_holder" };
+  if (n > CFG.MAX_HOLDERS) return { status: "drop", reason: "more_than_" + CFG.MAX_HOLDERS + "_holder" };
   if (!(w.creator in bal)) return { status: "drop", reason: "creator_sold_all" };
 
   // price: live market price first, fall back to the creator's launch buy price
@@ -326,6 +357,9 @@ function onEvent(msg) {
   if (!msg || msg.txType !== "create" || typeof msg.mint !== "string") return;
   stats.events++;
   lastEvent = Date.now();
+  // save credits: do nothing once the daily alert limit or the Helius budget is used up
+  if (capReached()) return bump("skipped_daily_alert_limit_reached");
+  if (rpcBudgetLeft() <= 0) return bump("skipped_helius_budget_used_up");
   if (seen.has(msg.mint)) return bump("pre_already_seen");
   if (!isAddr(msg.mint) || !isAddr(msg.traderPublicKey)) return bump("pre_bad_address");
   if (typeof msg.solAmount !== "number") return bump("pre_no_creator_buy_amount");
@@ -343,7 +377,6 @@ async function watchLoop() {
   while (!stopping) {
     await sleep(CFG.CHECK_EVERY_SEC * 1000);
     if (stopping) break;
-    if (Date.now() < heliusPausedUntil) continue;
 
     for (const [mint, w] of [...watch.entries()]) {
       if (Date.now() - w.t > CFG.WATCH_MINUTES * 60000) {
@@ -351,6 +384,10 @@ async function watchLoop() {
         watch.delete(mint);
       }
     }
+    if (Date.now() < heliusPausedUntil) continue;
+    if (capReached()) continue; // today's alert limit is done: no checks, no Helius calls
+    if (rpcBudgetLeft() <= 0) continue;
+
     const now = Date.now();
     const batch = [...watch.entries()]
       .filter(([, w]) => now - w.lastCheck >= checkEverySec((now - w.t) / 60000) * 1000)
@@ -359,12 +396,21 @@ async function watchLoop() {
 
     for (const [mint, w] of batch) {
       if (stopping) break;
+      if (capReached()) break;
       w.lastCheck = Date.now();
       let res;
       try { res = await checkWatch(mint, w); }
       catch (e) {
+        if (e && e.budget) {
+          await warn("Helius daily call budget (" + CFG.MAX_RPC_CALLS_PER_DAY + ") used up. Checks resume after midnight UTC.");
+          break;
+        }
         const msg = String(e && e.message ? e.message : "error").replace(HELIUS_KEY, "***").slice(0, 200);
         console.log("Holder check error:", msg);
+        if (/could not find|not a valid mint|invalid param|not found/i.test(msg)) {
+          w.lastWait = "mint_not_found_yet";
+          continue;
+        }
         if (/40[13]|429/.test(msg)) {
           heliusPausedUntil = Date.now() + 10 * 60000;
           await warn("Holder check problem: " + msg + ". Check your Helius key and credits.");
@@ -376,9 +422,6 @@ async function watchLoop() {
       }
       if (res.status === "drop") { bump("watch_drop_" + res.reason); watch.delete(mint); continue; }
       if (res.status !== "alert") { w.lastWait = res.reason; continue; }
-
-      if (st.day !== todayStr()) { st.day = todayStr(); st.count = 0; }
-      if (st.count >= CFG.MAX_PER_DAY) { bump("daily_cap_reached"); watch.delete(mint); continue; }
 
       const title = w.name || w.symbol
         ? `${esc(w.name)}${w.symbol ? " ($" + esc(w.symbol) + ")" : ""}`
@@ -439,7 +482,8 @@ function connect() {
 // ---------- main ----------
 async function main() {
   await refreshSol();
-  console.log("SOL/USD", solUsd, "| running for", CFG.RUN_MINUTES, "min | watching", watch.size);
+  console.log("SOL/USD", solUsd, "| running for", CFG.RUN_MINUTES, "min | watching", watch.size,
+    "| Helius calls today", st.rpcCalls);
   if (PING) await tg("✅ PumpPortal bot connected. Test run started.");
 
   const endAt = Date.now() + CFG.RUN_MINUTES * 60000;
