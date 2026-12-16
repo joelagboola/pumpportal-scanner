@@ -3,15 +3,19 @@ import fs from "node:fs";
 const CFG = {
   RUN_MINUTES: Number(process.env.RUN_MINUTES) > 0 ? Number(process.env.RUN_MINUTES) : 55,
   MAX_PER_DAY: 70,
-  MIN_CREATOR_USD: 2, // FILTER 1: creator must hold at least this much (also checked at launch)
-  MAX_HOLDERS: 1, // FILTER 2: only 1 real holder allowed (the creator)
-  WATCH_MINUTES: 120, // how long to keep retrying a token that can't be checked yet (2 hours)
+  MIN_CREATOR_USD: 2, // FILTER 1: creator must hold at least this much (checked at launch and at the end)
+  MAX_HOLDERS: 1, // FILTER 2: max real holders allowed (the creator counts as one)
+  HOLD_MINUTES: 50, // a token is only sent if it still passes after this long (50 minutes)
+  MIN_CREATOR_KEEP_PCT: 95, // creator must still hold at least this % of their launch buy (0 = off)
+  EARLY_CHECK_MIN: 3, // one cheap check at this age drops dumped / crowded tokens early
+  EARLY_DROP_EXTRA_ACCOUNTS: 2, // early check only drops tokens with clearly too many holders
+  FINAL_GRACE_MINUTES: 40, // how long past HOLD_MINUTES to keep trying (covers the gap between runs)
   CHECK_EVERY_SEC: 25, // how often the watch loop wakes up
-  // How often each watched token is re-checked, by its age: [token age under X minutes, check every Y seconds]
-  CHECK_SCHEDULE: [[3, 25], [15, 120], [Infinity, 600]],
+  EARLY_RETRY_SEC: 60,
+  FINAL_RETRY_SEC: 120,
   MAX_CHECKS_PER_CYCLE: 8,
   MAX_RPC_CALLS_PER_DAY: 25000, // hard daily ceiling on Helius calls (protects your free credits)
-  MAX_WATCH: 300,
+  MAX_WATCH: 2000,
   KEEP_SEEN: 5000,
   WARN_EVERY_HOURS: 6,
   SOL_USD_FALLBACK: 120, // only used if the live SOL price can't be fetched
@@ -40,12 +44,10 @@ const esc = (s) => String(s ?? "").replace(/&/g, "&amp;")
   .replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const fmtNum = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : n.toFixed(0);
-
-// how many seconds to wait between checks of a token, based on its age in minutes
-function checkEverySec(ageMin) {
-  for (const [maxAge, sec] of CFG.CHECK_SCHEDULE) if (ageMin < maxAge) return sec;
-  return 600;
-}
+const ageStr = (ms) => {
+  const m = Math.floor(ms / 60000);
+  return m >= 60 ? Math.floor(m / 60) + "h " + (m % 60) + "m" : m + "m";
+};
 
 // ---------- state ----------
 const STATE_FILE = "state.json";
@@ -94,7 +96,7 @@ function buildReport() {
   for (const k of Object.keys(rej).sort((a, b) => rej[b] - rej[a])) {
     lines.push(`  ${k}: ${rej[k]}`);
   }
-  lines.push("", `still watching: ${watch.size}`);
+  lines.push("", `still watching (waiting for the ${CFG.HOLD_MINUTES}-minute check): ${watch.size}`);
   return lines.join("\n");
 }
 
@@ -212,15 +214,28 @@ async function getPrice(mint) {
   return null;
 }
 
-// Returns {status: "wait" | "drop" | "alert", reason, ...}
-// Step 1 costs ONE Helius call and drops most tokens. Steps 2-3 (two more calls) only run
-// when the token still looks valid, and their result is reused until the holders change.
-async function checkWatch(mint, w) {
+async function largestAccounts(mint) {
   const big = await rpc("getTokenLargestAccounts", [mint, { commitment: "confirmed" }]);
-  const accts = (Array.isArray(big?.value) ? big.value : []).filter((a) => Number(a.amount) > 0);
-  if (accts.length === 0) return { status: "wait", reason: "no_token_accounts_yet" };
-  // the bonding curve holds one account, so more than MAX_HOLDERS + 1 accounts means too many holders
-  if (accts.length > CFG.MAX_HOLDERS + 1) return { status: "drop", reason: "more_than_" + CFG.MAX_HOLDERS + "_holder" };
+  return (Array.isArray(big?.value) ? big.value : []).filter((a) => Number(a.amount) > 0);
+}
+
+// EARLY check (1 Helius call): drop tokens that are already dumped or crowded.
+// Returns {drop: reason} | {retry: reason} | {ok: true}
+async function earlyCheck(mint) {
+  const accts = await largestAccounts(mint);
+  if (accts.length === 0) return { retry: "no_token_accounts_yet" };
+  // the bonding curve holds one account; if only one account is left, the creator sold everything
+  if (accts.length === 1) return { drop: "creator_sold_all_early" };
+  if (accts.length > CFG.MAX_HOLDERS + 1 + CFG.EARLY_DROP_EXTRA_ACCOUNTS) return { drop: "too_many_holders_early" };
+  return { ok: true };
+}
+
+// FINAL check (after HOLD_MINUTES): everything must still be true.
+// Returns {status: "wait" | "drop" | "alert", reason, ...}
+async function finalCheck(mint, w) {
+  const accts = await largestAccounts(mint);
+  if (accts.length === 0) return { status: "wait", reason: "no_token_accounts" };
+  if (accts.length > CFG.MAX_HOLDERS + 1) return { status: "drop", reason: "too_many_holders" };
 
   const sig = accts.map((a) => a.address + ":" + a.amount).sort().join("|");
   let bal;
@@ -261,9 +276,13 @@ async function checkWatch(mint, w) {
   }
 
   const n = Object.keys(bal).length;
-  if (n < 1) return { status: "wait", reason: "no_real_wallet_yet" };
-  if (n > CFG.MAX_HOLDERS) return { status: "drop", reason: "more_than_" + CFG.MAX_HOLDERS + "_holder" };
+  if (n < 1) return { status: "drop", reason: "creator_sold_all" };
+  if (n > CFG.MAX_HOLDERS) return { status: "drop", reason: "too_many_holders" };
   if (!(w.creator in bal)) return { status: "drop", reason: "creator_sold_all" };
+
+  const keptPct = w.initialBuy > 0 ? bal[w.creator] / w.initialBuy * 100 : null;
+  if (CFG.MIN_CREATOR_KEEP_PCT > 0 && keptPct !== null && keptPct < CFG.MIN_CREATOR_KEEP_PCT)
+    return { status: "drop", reason: "creator_sold_part" };
 
   // price: live market price first, fall back to the creator's launch buy price
   let price = await getPrice(mint);
@@ -271,12 +290,12 @@ async function checkWatch(mint, w) {
   if (price === null) return { status: "wait", reason: "no_price_found" };
 
   const creatorUsd = bal[w.creator] * price;
-  if (creatorUsd < CFG.MIN_CREATOR_USD) return { status: "wait", reason: "creator_holds_below_min" };
+  if (creatorUsd < CFG.MIN_CREATOR_USD) return { status: "drop", reason: "creator_value_below_min" };
 
   const holders = Object.entries(bal)
     .map(([wallet, amount]) => ({ wallet, amount, usd: amount * price, isCreator: wallet === w.creator }))
     .sort((a, b) => b.amount - a.amount);
-  return { status: "alert", holders, creatorUsd };
+  return { status: "alert", holders, creatorUsd, keptPct };
 }
 
 // ---------- new token pipeline ----------
@@ -332,7 +351,7 @@ async function fetchMeta(uri) {
   return { meta: null, why };
 }
 
-// creator buy is big enough: now make sure there is NO X account, then watch holders
+// creator buy is big enough: now make sure there is NO X account, then put it on the watchlist
 async function admit(msg, usd) {
   const { meta, why } = await fetchMeta(msg.uri);
   if (!meta) return bump("meta_fetch_failed_" + why);
@@ -344,7 +363,7 @@ async function admit(msg, usd) {
     symbol: typeof msg.symbol === "string" ? msg.symbol.slice(0, 15) : "",
     launchUsd: usd,
     initialBuy: Number(msg.initialBuy) > 0 ? Number(msg.initialBuy) : 0,
-    t: Date.now(), lastCheck: 0, errs: 0,
+    t: Date.now(), lastCheck: 0, errs: 0, early: false,
   });
   stats.watched++;
   while (watch.size > CFG.MAX_WATCH) {
@@ -373,14 +392,70 @@ function onEvent(msg) {
 
 let stopping = false;
 let heliusPausedUntil = 0;
+
+// handles a Helius error; returns true if the loop should stop for this cycle
+async function onRpcError(e, w) {
+  if (e && e.budget) {
+    await warn("Helius daily call budget (" + CFG.MAX_RPC_CALLS_PER_DAY + ") used up. Checks resume after midnight UTC.");
+    return true;
+  }
+  const msg = String(e && e.message ? e.message : "error").replace(HELIUS_KEY, "***").slice(0, 200);
+  console.log("Holder check error:", msg);
+  if (/could not find|not a valid mint|invalid param|not found/i.test(msg)) {
+    w.lastWait = "mint_not_found_yet";
+    return false;
+  }
+  if (/40[13]|429/.test(msg)) {
+    heliusPausedUntil = Date.now() + 10 * 60000;
+    await warn("Holder check problem: " + msg + ". Check your Helius key and credits.");
+    return true;
+  }
+  w.errs = (w.errs || 0) + 1;
+  return false;
+}
+
+async function sendAlert(mint, w, res, now) {
+  const title = w.name || w.symbol
+    ? `${esc(w.name)}${w.symbol ? " ($" + esc(w.symbol) + ")" : ""}`
+    : "(no name)";
+  const lines = [
+    "🆕 <b>New memecoin candidate</b>",
+    title,
+    "",
+    `CA: <code>${esc(mint)}</code>`,
+    "",
+    `<b>Held for ${ageStr(now - w.t)} - creator has NOT sold</b>`,
+    `<b>Holders: ${res.holders.length}</b> | Creator holds: $${res.creatorUsd.toFixed(0)}` +
+      (res.keptPct !== null ? ` (${res.keptPct.toFixed(0)}% of launch buy)` : ""),
+    `Creator launch buy: ~$${w.launchUsd.toFixed(0)}`,
+    "",
+    "<b>Breakdown:</b>",
+  ];
+  res.holders.forEach((h, i) => {
+    const pct = (h.amount / PUMP_SUPPLY * 100).toFixed(2);
+    lines.push(
+      `${i + 1}. ${h.isCreator ? "Creator" : "Holder"} <code>${esc(h.wallet)}</code>`,
+      `   ${fmtNum(h.amount)} tokens (${pct}%) ≈ $${h.usd.toFixed(0)}`,
+    );
+  });
+  lines.push(
+    "",
+    `X search: https://x.com/search?q=${esc(mint)}`,
+    `Chart: https://dexscreener.com/solana/${esc(mint)}`,
+    `Pump: https://pump.fun/coin/${esc(mint)}`,
+  );
+  return tg(lines.join("\n"));
+}
+
 async function watchLoop() {
   while (!stopping) {
     await sleep(CFG.CHECK_EVERY_SEC * 1000);
     if (stopping) break;
 
+    const now0 = Date.now();
     for (const [mint, w] of [...watch.entries()]) {
-      if (Date.now() - w.t > CFG.WATCH_MINUTES * 60000) {
-        bump("watch_expired_" + (w.lastWait || "never_checked"));
+      if (now0 - w.t > (CFG.HOLD_MINUTES + CFG.FINAL_GRACE_MINUTES) * 60000) {
+        bump("expired_final_check_" + (w.lastWait || "never_ran"));
         watch.delete(mint);
       }
     }
@@ -388,72 +463,52 @@ async function watchLoop() {
     if (capReached()) continue; // today's alert limit is done: no checks, no Helius calls
     if (rpcBudgetLeft() <= 0) continue;
 
+    // which tokens are due for a check right now
     const now = Date.now();
-    const batch = [...watch.entries()]
-      .filter(([, w]) => now - w.lastCheck >= checkEverySec((now - w.t) / 60000) * 1000)
-      .sort((a, b) => a[1].lastCheck - b[1].lastCheck)
-      .slice(0, CFG.MAX_CHECKS_PER_CYCLE);
+    const due = [];
+    for (const [mint, w] of watch.entries()) {
+      const age = now - w.t;
+      const since = now - (w.lastCheck || 0);
+      if (age >= CFG.HOLD_MINUTES * 60000) {
+        if (since >= CFG.FINAL_RETRY_SEC * 1000) due.push([mint, w, "final"]);
+      } else if (!w.early && age >= CFG.EARLY_CHECK_MIN * 60000) {
+        if (since >= CFG.EARLY_RETRY_SEC * 1000) due.push([mint, w, "early"]);
+      }
+    }
+    due.sort((a, b) => ((a[2] === "final" ? 0 : 1) - (b[2] === "final" ? 0 : 1)) || (a[1].lastCheck - b[1].lastCheck));
 
-    for (const [mint, w] of batch) {
+    for (const [mint, w, kind] of due.slice(0, CFG.MAX_CHECKS_PER_CYCLE)) {
       if (stopping) break;
       if (capReached()) break;
       w.lastCheck = Date.now();
-      let res;
-      try { res = await checkWatch(mint, w); }
-      catch (e) {
-        if (e && e.budget) {
-          await warn("Helius daily call budget (" + CFG.MAX_RPC_CALLS_PER_DAY + ") used up. Checks resume after midnight UTC.");
-          break;
-        }
-        const msg = String(e && e.message ? e.message : "error").replace(HELIUS_KEY, "***").slice(0, 200);
-        console.log("Holder check error:", msg);
-        if (/could not find|not a valid mint|invalid param|not found/i.test(msg)) {
-          w.lastWait = "mint_not_found_yet";
+
+      if (kind === "early") {
+        let r;
+        try { r = await earlyCheck(mint); }
+        catch (e) {
+          if (await onRpcError(e, w)) break;
+          if (w.errs >= 5) { bump("watch_dropped_after_errors"); watch.delete(mint); }
           continue;
         }
-        if (/40[13]|429/.test(msg)) {
-          heliusPausedUntil = Date.now() + 10 * 60000;
-          await warn("Holder check problem: " + msg + ". Check your Helius key and credits.");
-          break;
-        }
-        w.errs++;
+        if (r.drop) { bump("early_drop_" + r.drop); watch.delete(mint); }
+        else if (r.retry) { w.lastWait = r.retry; }
+        else { w.early = true; }
+        continue;
+      }
+
+      let res;
+      try { res = await finalCheck(mint, w); }
+      catch (e) {
+        if (await onRpcError(e, w)) break;
         if (w.errs >= 5) { bump("watch_dropped_after_errors"); watch.delete(mint); }
         continue;
       }
-      if (res.status === "drop") { bump("watch_drop_" + res.reason); watch.delete(mint); continue; }
+      if (res.status === "drop") { bump("final_drop_" + res.reason); watch.delete(mint); continue; }
       if (res.status !== "alert") { w.lastWait = res.reason; continue; }
-
-      const title = w.name || w.symbol
-        ? `${esc(w.name)}${w.symbol ? " ($" + esc(w.symbol) + ")" : ""}`
-        : "(no name)";
-      const lines = [
-        "🆕 <b>New memecoin candidate</b>",
-        title,
-        "",
-        `CA: <code>${esc(mint)}</code>`,
-        "",
-        `<b>Holders: ${res.holders.length}</b> | Creator holds: $${res.creatorUsd.toFixed(0)}`,
-        `Creator launch buy: ~$${w.launchUsd.toFixed(0)}`,
-        "",
-        "<b>Breakdown:</b>",
-      ];
-      res.holders.forEach((h, i) => {
-        const pct = (h.amount / PUMP_SUPPLY * 100).toFixed(2);
-        lines.push(
-          `${i + 1}. ${h.isCreator ? "Creator" : "Holder"} <code>${esc(h.wallet)}</code>`,
-          `   ${fmtNum(h.amount)} tokens (${pct}%) ≈ $${h.usd.toFixed(0)}`,
-        );
-      });
-      lines.push(
-        "",
-        `X search: https://x.com/search?q=${esc(mint)}`,
-        `Chart: https://dexscreener.com/solana/${esc(mint)}`,
-        `Pump: https://pump.fun/coin/${esc(mint)}`,
-      );
 
       watch.delete(mint); st.count++;
       save();
-      const ok = await tg(lines.join("\n"));
+      const ok = await sendAlert(mint, w, res, Date.now());
       if (!ok) { st.count--; break; }
       stats.alerts++;
     }
