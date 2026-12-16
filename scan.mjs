@@ -9,7 +9,8 @@ const CFG = {
   MIN_CREATOR_KEEP_PCT: 95, // creator must still hold at least this % of their launch buy (0 = off)
   EARLY_CHECK_MIN: 3, // one cheap check at this age drops dumped / crowded tokens early
   EARLY_DROP_EXTRA_ACCOUNTS: 2, // early check only drops tokens with clearly too many holders
-  FINAL_GRACE_MINUTES: 40, // how long past HOLD_MINUTES to keep trying (covers the gap between runs)
+  FINAL_GRACE_MINUTES: 40, // how long past HOLD_MINUTES to keep retrying a check that could not finish
+  HARD_EXPIRE_HOURS: 6, // a token that still could not be checked after this long is dropped
   CHECK_EVERY_SEC: 25, // how often the watch loop wakes up
   EARLY_RETRY_SEC: 60,
   FINAL_RETRY_SEC: 120,
@@ -20,6 +21,8 @@ const CFG = {
   WARN_EVERY_HOURS: 6,
   SOL_USD_FALLBACK: 120, // only used if the live SOL price can't be fetched
   SUMMARY_EVERY_RUN: true, // true = Telegram summary after every run, false = only after manual runs
+  FAIL_MESSAGES: "digest", // tokens that did NOT pass: "digest" = grouped message, "each" = one message per token, "off" = none
+  DIGEST_EVERY_MIN: 10, // how often the grouped "did not pass" message is sent
 };
 
 const TG_TOKEN = (process.env.TG_TOKEN || "").trim();
@@ -144,6 +147,59 @@ async function tg(text, html = true) {
 async function warn(msg) {
   if (Date.now() - st.lastWarn < CFG.WARN_EVERY_HOURS * 3600000) return;
   if (await tg("⚠️ PumpPortal bot warning: " + esc(msg))) st.lastWarn = Date.now();
+}
+
+// ---------- "did not pass" messages ----------
+const REASON_TEXT = {
+  creator_sold_all: "creator sold everything",
+  creator_sold_all_early: "creator sold everything",
+  creator_sold_part: "creator sold part of their tokens",
+  creator_value_below_min: "creator holds less than the minimum",
+  too_many_holders: "too many holders",
+  too_many_holders_early: "too many holders",
+  watch_dropped_after_errors: "could not be checked (errors)",
+  expired: "could not be checked in time",
+};
+const reasonText = (r) => REASON_TEXT[r] || String(r).replace(/_/g, " ");
+
+const failed = []; // tokens that did not pass, waiting to be reported
+let lastDigest = Date.now();
+
+function failLine(f) {
+  const name = f.name || f.symbol
+    ? `${esc(f.name)}${f.symbol ? " ($" + esc(f.symbol) + ")" : ""}`
+    : "(no name)";
+  return `❌ ${name}\n${esc(reasonText(f.reason))} (${esc(f.stage)}, ${ageStr(f.age)} old)\n<code>${esc(f.mint)}</code>`;
+}
+
+async function reportFail(mint, w, reason, stage) {
+  if (CFG.FAIL_MESSAGES === "off") return;
+  const item = {
+    mint, reason, stage, age: Date.now() - (w.t || Date.now()),
+    name: w.name || "", symbol: w.symbol || "",
+  };
+  if (CFG.FAIL_MESSAGES === "each") {
+    await tg("<b>Did not pass the filter check</b>\n\n" + failLine(item));
+    return;
+  }
+  failed.push(item);
+}
+
+async function sendFailDigest(force) {
+  if (!failed.length) return;
+  if (!force && Date.now() - lastDigest < CFG.DIGEST_EVERY_MIN * 60000) return;
+  lastDigest = Date.now();
+  const items = failed.splice(0, failed.length);
+  let chunk = `<b>Did not pass the filter check: ${items.length}</b>`;
+  for (const f of items) {
+    const line = failLine(f);
+    if (chunk.length + line.length + 2 > 3500) { // Telegram messages are limited in length
+      await tg(chunk);
+      chunk = "<b>(continued)</b>";
+    }
+    chunk += "\n\n" + line;
+  }
+  await tg(chunk);
 }
 
 // ---------- SOL price ----------
@@ -419,7 +475,7 @@ async function sendAlert(mint, w, res, now) {
     ? `${esc(w.name)}${w.symbol ? " ($" + esc(w.symbol) + ")" : ""}`
     : "(no name)";
   const lines = [
-    "🆕 <b>New memecoin candidate</b>",
+    `✅ <b>PASSED the ${CFG.HOLD_MINUTES}-minute check</b>`,
     title,
     "",
     `CA: <code>${esc(mint)}</code>`,
@@ -452,11 +508,19 @@ async function watchLoop() {
     await sleep(CFG.CHECK_EVERY_SEC * 1000);
     if (stopping) break;
 
+    await sendFailDigest(false);
+
+    // Remove tokens that are too old. A token is NEVER dropped for being late unless its final
+    // check was tried at least once (so a gap between runs can no longer make tokens vanish unchecked).
     const now0 = Date.now();
     for (const [mint, w] of [...watch.entries()]) {
-      if (now0 - w.t > (CFG.HOLD_MINUTES + CFG.FINAL_GRACE_MINUTES) * 60000) {
+      const age = now0 - w.t;
+      const graceOver = age > (CFG.HOLD_MINUTES + CFG.FINAL_GRACE_MINUTES) * 60000;
+      const hardOver = age > CFG.HARD_EXPIRE_HOURS * 3600000;
+      if (hardOver || (graceOver && w.finalTried)) {
         bump("expired_final_check_" + (w.lastWait || "never_ran"));
         watch.delete(mint);
+        await reportFail(mint, w, "expired", "timeout");
       }
     }
     if (Date.now() < heliusPausedUntil) continue;
@@ -487,23 +551,37 @@ async function watchLoop() {
         try { r = await earlyCheck(mint); }
         catch (e) {
           if (await onRpcError(e, w)) break;
-          if (w.errs >= 5) { bump("watch_dropped_after_errors"); watch.delete(mint); }
+          if (w.errs >= 5) {
+            bump("watch_dropped_after_errors"); watch.delete(mint);
+            await reportFail(mint, w, "watch_dropped_after_errors", "3-minute check");
+          }
           continue;
         }
-        if (r.drop) { bump("early_drop_" + r.drop); watch.delete(mint); }
+        if (r.drop) {
+          bump("early_drop_" + r.drop); watch.delete(mint);
+          await reportFail(mint, w, r.drop, "early check");
+        }
         else if (r.retry) { w.lastWait = r.retry; }
         else { w.early = true; }
         continue;
       }
 
+      w.finalTried = true;
       let res;
       try { res = await finalCheck(mint, w); }
       catch (e) {
         if (await onRpcError(e, w)) break;
-        if (w.errs >= 5) { bump("watch_dropped_after_errors"); watch.delete(mint); }
+        if (w.errs >= 5) {
+          bump("watch_dropped_after_errors"); watch.delete(mint);
+          await reportFail(mint, w, "watch_dropped_after_errors", HOLD_LABEL());
+        }
         continue;
       }
-      if (res.status === "drop") { bump("final_drop_" + res.reason); watch.delete(mint); continue; }
+      if (res.status === "drop") {
+        bump("final_drop_" + res.reason); watch.delete(mint);
+        await reportFail(mint, w, res.reason, HOLD_LABEL());
+        continue;
+      }
       if (res.status !== "alert") { w.lastWait = res.reason; continue; }
 
       watch.delete(mint); st.count++;
@@ -514,6 +592,8 @@ async function watchLoop() {
     }
   }
 }
+
+const HOLD_LABEL = () => CFG.HOLD_MINUTES + "-minute check";
 
 // ---------- websocket ----------
 let ws = null, lastEvent = Date.now();
@@ -564,6 +644,8 @@ async function main() {
   try { ws && ws.close(); } catch {}
   await sleep(1500);
   save();
+
+  await sendFailDigest(true); // send any "did not pass" messages that are still waiting
 
   const report = buildReport();
   console.log(report);
