@@ -5,8 +5,10 @@ const CFG = {
   MAX_PER_DAY: 70,
   MIN_CREATOR_USD: 2, // FILTER 1: creator must hold at least this much (also checked at launch)
   MAX_HOLDERS: 1, // FILTER 2: only 1 real holder allowed (the creator)
-  WATCH_MINUTES: 10, // how long to keep retrying a token that can't be checked yet
-  CHECK_EVERY_SEC: 25, // how often watched tokens are checked
+  WATCH_MINUTES: 120, // how long to keep retrying a token that can't be checked yet (2 hours)
+  CHECK_EVERY_SEC: 25, // how often the watch loop wakes up
+  // How often each watched token is re-checked, by its age: [token age under X minutes, check every Y seconds]
+  CHECK_SCHEDULE: [[3, 25], [15, 120], [Infinity, 600]],
   MAX_CHECKS_PER_CYCLE: 8,
   MAX_TOKEN_ACCOUNTS: 6,
   MAX_WATCH: 300,
@@ -39,6 +41,12 @@ const esc = (s) => String(s ?? "").replace(/&/g, "&amp;")
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const short = (a) => a.slice(0, 4) + "..." + a.slice(-4);
 const fmtNum = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "K" : n.toFixed(0);
+
+// how many seconds to wait between checks of a token, based on its age in minutes
+function checkEverySec(ageMin) {
+  for (const [maxAge, sec] of CFG.CHECK_SCHEDULE) if (ageMin < maxAge) return sec;
+  return 600;
+}
 
 // ---------- state ----------
 const STATE_FILE = "state.json";
@@ -343,7 +351,9 @@ async function watchLoop() {
         watch.delete(mint);
       }
     }
+    const now = Date.now();
     const batch = [...watch.entries()]
+      .filter(([, w]) => now - w.lastCheck >= checkEverySec((now - w.t) / 60000) * 1000)
       .sort((a, b) => a[1].lastCheck - b[1].lastCheck)
       .slice(0, CFG.MAX_CHECKS_PER_CYCLE);
 
